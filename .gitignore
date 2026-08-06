@@ -1,0 +1,7 @@
+node_modules/
+dist/
+.dev.vars
+.wrangler/
+artifacts/
+gpx-mongolia-trip-naadam-files.zip
+New file 1.gpx
