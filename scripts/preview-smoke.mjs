@@ -1,0 +1,25 @@
+import { chromium } from "playwright";
+
+const browser = await chromium.launch({
+  executablePath: "C:/Program Files/Google/Chrome/Application/chrome.exe",
+  headless: true
+});
+const page = await browser.newPage({ viewport: { width: 1440, height: 950 } });
+const errors = [];
+page.on("pageerror", error => errors.push(error.message));
+await page.goto("http://127.0.0.1:4173", { waitUntil: "domcontentloaded", timeout: 30_000 });
+await page.locator("#loading-screen.done").waitFor({ timeout: 30_000 });
+await page.waitForTimeout(600);
+const result = await page.evaluate(() => ({
+  countryLabels: document.querySelectorAll(".country-label").length,
+  mapCanvases: document.querySelectorAll("#map canvas").length,
+  dates: document.querySelectorAll(".day-button").length,
+  distance: document.getElementById("trip-distance")?.textContent
+}));
+if (result.countryLabels < 5) throw new Error("Bundled country labels did not render in production");
+if (result.mapCanvases < 2) throw new Error("Basemap and route canvases did not render in production");
+if (result.dates !== 7) throw new Error(`Expected 7 dates, received ${result.dates}`);
+if (errors.length) throw new Error(`Production browser errors:\n${errors.join("\n")}`);
+await page.screenshot({ path: "artifacts/production-preview.png", fullPage: true });
+await browser.close();
+console.log(JSON.stringify(result, null, 2));
