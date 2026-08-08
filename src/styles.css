@@ -22,6 +22,14 @@ button, a, label { -webkit-tap-highlight-color: transparent; }
 button { color: inherit; }
 
 #map { position: absolute; inset: 0; z-index: 0; background: #cbd7d2; }
+.map-perspective-scene {
+  position: absolute; inset: 0; transform: none; transform-origin: 50% 64%;
+  transition: transform 1.45s cubic-bezier(.22, .74, .22, 1); will-change: transform; backface-visibility: hidden;
+}
+#app.journey-tilted { background: #dfe3da; perspective: 1500px; }
+#app.journey-tilted .map-perspective-scene {
+  transform: perspective(1500px) rotateX(7.5deg) scale(1.14) translateY(-10px);
+}
 .leaflet-container { font-family: "DM Sans", sans-serif; }
 .leaflet-control-attribution { background: rgba(244, 240, 231, 0.78) !important; color: #5f675e !important; font-size: 10px !important; }
 .leaflet-control-attribution a { color: #3d5947 !important; }
@@ -33,6 +41,75 @@ button { color: inherit; }
 .city-label { display: flex !important; align-items: center; gap: 6px; width: max-content !important; color: #4a574e; font-size: 9px; font-weight: 600; white-space: nowrap; }
 .city-label i { display: block; flex: none; width: 6px; height: 6px; border: 1px solid #fff; border-radius: 50%; background: #4c5e51; box-shadow: 0 0 0 1px #4c5e51; }
 .city-label span { padding: 2px 4px; background: rgba(229,231,221,.72); }
+.day-callout { border: 0 !important; background: transparent !important; transition: opacity .2s; }
+.day-callout span {
+  position: absolute; left: 50%; bottom: 0; display: inline-flex; align-items: center; gap: 6px;
+  min-width: max-content; padding: 7px 10px; border: 1px solid rgba(23,32,25,.18); border-radius: 5px;
+  color: var(--ink); background: rgba(255,253,248,.96); box-shadow: 0 5px 16px rgba(20,28,21,.16);
+  font-size: 10px; font-weight: 700; letter-spacing: .05em; text-transform: uppercase;
+  transform: translateX(-50%);
+}
+.day-callout span::after {
+  content: ""; position: absolute; left: 50%; bottom: -5px; width: 8px; height: 8px;
+  border-right: 1px solid rgba(23,32,25,.18); border-bottom: 1px solid rgba(23,32,25,.18);
+  background: rgba(255,253,248,.96); transform: translateX(-50%) rotate(45deg);
+}
+.day-callout span::before {
+  content: ""; position: absolute; z-index: -1; left: 50%; top: 100%; width: 1px; height: 34px;
+  background: color-mix(in srgb, var(--day-color) 72%, #172019); transform: translateX(-50%);
+}
+.day-callout i { width: 7px; height: 7px; border-radius: 50%; background: var(--day-color); }
+
+.journey-vehicle-icon { border: 0 !important; background: transparent !important; }
+.journey-vehicle-stage {
+  position: relative; width: 48px; height: 68px; transform: rotate(var(--vehicle-heading, 0deg));
+  transform-origin: 50% 56%; will-change: transform;
+}
+.journey-vehicle-ground-shadow {
+  position: absolute; z-index: 0; left: 7px; top: 45px; width: 36px; height: 13px; border-radius: 50%;
+  background: rgba(20, 28, 21, .34); filter: blur(3px); transform: rotate(-8deg);
+}
+.journey-vehicle-upright {
+  position: absolute; z-index: 1; inset: -3px -2px 3px 1px; transform-origin: 50% 76%;
+  transform: perspective(420px) rotateX(-10deg) translateY(-4px) scale(1.08);
+  filter: drop-shadow(0 5px 3px rgba(20, 28, 21, .22));
+}
+.journey-vehicle {
+  width: 48px; height: 68px;
+}
+.journey-vehicle svg { display: block; width: 100%; height: 100%; overflow: visible; }
+.journey-vehicle-wheels { fill: #222826; stroke: #0f1211; stroke-width: .7; }
+.journey-vehicle-body { fill: #c9cece; stroke: #59615f; stroke-width: 1.1; }
+.journey-vehicle-side { fill: #8e9796; stroke: #4e5654; stroke-width: 1; }
+.journey-vehicle-front { fill: #aeb5b4; stroke: #59615f; stroke-width: 1; }
+.journey-vehicle-hood { fill: #e2e5e4; stroke: #7a8280; stroke-width: .75; }
+.journey-vehicle-glass { fill: #52666b; stroke: #e8eeec; stroke-width: .75; }
+.journey-vehicle-side-glass { fill: #3f5358; stroke: #aeb9b8; stroke-width: .65; }
+.journey-vehicle-roof { fill: #b8bfbe; stroke: #707977; stroke-width: .75; }
+.journey-vehicle-detail { fill: none; stroke: #717a78; stroke-width: .7; }
+.journey-vehicle-grille { fill: none; stroke: #505957; stroke-width: 1.2; }
+.journey-vehicle-lights { fill: #fff1b3; stroke: #8d8664; stroke-width: .35; }
+
+.start-travel {
+  position: fixed; z-index: 520; left: 30px; bottom: 28px; display: inline-flex; align-items: center; gap: 34px;
+  min-width: 178px; padding: 16px 19px; border: 0; border-radius: 2px; color: #fff; background: var(--ink);
+  box-shadow: 0 13px 38px rgba(20,28,21,.22); cursor: pointer; font-size: 12px; font-style: normal;
+  font-weight: 700; letter-spacing: .04em; text-transform: uppercase;
+  transition: opacity .3s, transform .3s, visibility .3s, background .2s;
+}
+.start-travel i { margin-left: auto; color: #cad4ca; font-family: "Newsreader", serif; font-size: 18px; font-style: normal; }
+.start-travel:hover { background: #29362b; transform: translateY(-2px); }
+#app:not(.journey-landing) .start-travel,
+#app.journey-started .start-travel { opacity: 0; visibility: hidden; transform: translateY(10px); pointer-events: none; }
+#app.journey-landing .masthead,
+#app.journey-landing .intro-card,
+#app.journey-landing .day-rail,
+#app.journey-landing .map-key,
+#app.journey-landing .reset-map,
+#app.journey-landing .detail-panel {
+  opacity: 0; visibility: hidden; pointer-events: none;
+}
+#app.journey-landing .route-line { pointer-events: none; }
 
 .masthead {
   position: fixed; top: 0; left: 0; right: 0; z-index: 500;
@@ -181,6 +258,7 @@ button { color: inherit; }
 @keyframes pulse { 50% { transform: scale(1.08); box-shadow: 0 0 0 10px rgba(23,32,25,.08); } }
 
 @media (max-width: 900px) {
+  .start-travel { left: 18px; bottom: 18px; }
   .intro-card { top: 92px; left: 18px; width: 315px; padding: 24px; }
   .day-rail { left: 18px; right: 18px; bottom: 17px; overflow-x: auto; }
   .rail-label, .day-button { flex: none; padding-inline: 12px; }

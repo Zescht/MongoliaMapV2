@@ -1,5 +1,6 @@
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
+import "leaflet-polylineoffset";
 import worldAtlas from "world-atlas/countries-110m.json";
 import "./styles.css";
 import { tripContent } from "./content.js";
@@ -16,15 +17,28 @@ const pictureAssets = import.meta.glob("../Picture/**/*.{jpg,jpeg,png,webp,gif,a
   eager: true
 });
 
-const DAY_COLORS = ["#e85b2b", "#d6a321", "#23867a", "#4b6cb7", "#8b5ea7", "#bd4968", "#557a3e", "#b46831"];
+const DAY_COLORS = ["#e85b2b", "#d6a321", "#23867a", "#ff2d8d", "#173f8f", "#bd4968", "#557a3e", "#b46831"];
 const MONGOLIA_CENTER = [46.8625, 103.8467];
 const PAGE_SIZE = 100;
+const SHARED_CORRIDOR_PAIRS = [
+  ["09.07", "12.07"],
+  ["13.07", "16.07"],
+  ["12.07", "16.07"]
+];
+const SHARED_CORRIDOR_RADIUS_METRES = 50;
+const SHARED_CORRIDOR_HALF_WEIGHT = 4;
+const SHARED_CORRIDOR_HOVER_HALF_WEIGHT = 5.25;
+const SHARED_CORRIDOR_OFFSET_RATIO = .44;
+const DAY_ONE_DRAW_DURATION = 18_000;
 
 const state = {
   routes: [],
   days: [],
   selectedRoute: null,
   activeDay: "all",
+  journeyStarted: false,
+  journeyAnimating: false,
+  journeyVehicle: null,
   page: 1,
   objectUrls: [],
   fullBounds: null,
@@ -32,7 +46,7 @@ const state = {
 };
 
 const els = Object.fromEntries([
-  "intro-card", "explore-button", "trip-distance", "trip-days", "trip-day-word", "trip-points", "day-list",
+  "start-travel", "intro-card", "explore-button", "trip-distance", "trip-days", "trip-day-word", "trip-points", "day-list",
   "detail-panel", "panel-color", "panel-eyebrow", "panel-title", "panel-subtitle", "panel-close",
   "metric-grid", "route-note", "route-note-input", "edit-note-button", "note-actions", "save-note",
   "cancel-note", "media-upload", "media-grid", "upload-note", "see-more-button", "data-modal", "modal-backdrop",
@@ -47,8 +61,14 @@ const map = L.map("map", {
   minZoom: 3,
   maxZoom: 17,
   zoomControl: false,
-  preferCanvas: true
+  preferCanvas: false
 });
+
+const perspectiveScene = document.createElement("div");
+perspectiveScene.className = "map-perspective-scene";
+const leafletMapPane = map.getPane("mapPane");
+leafletMapPane.parentNode.insertBefore(perspectiveScene, leafletMapPane);
+perspectiveScene.appendChild(leafletMapPane);
 
 function topojsonCountries(topology) {
   const { scale = [1, 1], translate = [0, 0] } = topology.transform || {};
@@ -153,7 +173,6 @@ addLocalBasemap();
 // layer sits below these tiles and remains visible if the tile host is blocked.
 L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
   maxZoom: 19,
-  crossOrigin: true,
   attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
 }).addTo(map);
 
@@ -393,26 +412,463 @@ function formatTime(date) {
   return date ? date.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", timeZone: "UTC" }) : "—";
 }
 
-function createRouteLayer(route) {
-  const latLngs = route.segments.map(segment => segment.map(point => [point.latitude, point.longitude]));
-  const layer = L.polyline(latLngs, {
-    color: route.color,
-    weight: 4.5,
-    opacity: 0.92,
-    lineCap: "round",
-    lineJoin: "round",
-    interactive: true,
-    className: `route-line route-${route.dayKey.replace(".", "-")}`
-  }).addTo(map);
-  layer.on("mouseover", () => layer.setStyle({ weight: 7, opacity: 1 }));
-  layer.on("mouseout", () => {
-    if (state.selectedRoute?.dayKey !== route.dayKey) layer.setStyle({ weight: 4.5, opacity: .92 });
+function projectToMetres(point) {
+  return {
+    x: point.longitude * 111_320 * Math.cos(47 * Math.PI / 180),
+    y: point.latitude * 110_540
+  };
+}
+
+function corridorSegmentGrid(segments, cellSize = SHARED_CORRIDOR_RADIUS_METRES) {
+  const grid = new Map();
+  for (const points of segments) {
+    for (let index = 1; index < points.length; index++) {
+      const start = projectToMetres(points[index - 1]);
+      const end = projectToMetres(points[index]);
+      const segment = { start, end };
+      const minX = Math.floor((Math.min(start.x, end.x) - SHARED_CORRIDOR_RADIUS_METRES) / cellSize);
+      const maxX = Math.floor((Math.max(start.x, end.x) + SHARED_CORRIDOR_RADIUS_METRES) / cellSize);
+      const minY = Math.floor((Math.min(start.y, end.y) - SHARED_CORRIDOR_RADIUS_METRES) / cellSize);
+      const maxY = Math.floor((Math.max(start.y, end.y) + SHARED_CORRIDOR_RADIUS_METRES) / cellSize);
+      for (let x = minX; x <= maxX; x++) {
+        for (let y = minY; y <= maxY; y++) {
+          const key = `${x},${y}`;
+          if (!grid.has(key)) grid.set(key, []);
+          grid.get(key).push(segment);
+        }
+      }
+    }
+  }
+  return grid;
+}
+
+function isNearSharedCorridor(point, grid) {
+  const projected = projectToMetres(point);
+  const gridX = Math.floor(projected.x / SHARED_CORRIDOR_RADIUS_METRES);
+  const gridY = Math.floor(projected.y / SHARED_CORRIDOR_RADIUS_METRES);
+  return (grid.get(`${gridX},${gridY}`) || []).some(segment =>
+    squaredDistanceToSegment(projected, segment.start, segment.end) <= SHARED_CORRIDOR_RADIUS_METRES ** 2
+  );
+}
+
+function smoothSharedFlags(flags) {
+  const smoothed = [...flags];
+  let index = 0;
+  while (index < smoothed.length) {
+    if (smoothed[index]) { index++; continue; }
+    const start = index;
+    while (index < smoothed.length && !smoothed[index]) index++;
+    if (start > 0 && index < smoothed.length && index - start <= 10) smoothed.fill(true, start, index);
+  }
+  index = 0;
+  while (index < smoothed.length) {
+    if (!smoothed[index]) { index++; continue; }
+    const start = index;
+    while (index < smoothed.length && smoothed[index]) index++;
+    if (index - start < 4) smoothed.fill(false, start, index);
+  }
+  return smoothed;
+}
+
+function splitDisplaySegment(points, nearbyPoints) {
+  if (points.length < 2) return [];
+  const flags = smoothSharedFlags(points.map(point => isNearSharedCorridor(point, nearbyPoints)));
+  const pieces = [];
+  let start = 0;
+  let shared = flags[0];
+  for (let index = 1; index < points.length; index++) {
+    if (flags[index] === shared) continue;
+    pieces.push({ points: points.slice(Math.max(0, start - 1), index + 1), shared });
+    start = index;
+    shared = flags[index];
+  }
+  pieces.push({ points: points.slice(Math.max(0, start - 1)), shared });
+  return pieces.filter(piece => piece.points.length > 1);
+}
+
+function squaredDistanceToSegment(point, start, end) {
+  const deltaX = end.x - start.x;
+  const deltaY = end.y - start.y;
+  if (!deltaX && !deltaY) return (point.x - start.x) ** 2 + (point.y - start.y) ** 2;
+  const position = Math.max(0, Math.min(1,
+    ((point.x - start.x) * deltaX + (point.y - start.y) * deltaY) / (deltaX ** 2 + deltaY ** 2)
+  ));
+  const nearestX = start.x + position * deltaX;
+  const nearestY = start.y + position * deltaY;
+  return (point.x - nearestX) ** 2 + (point.y - nearestY) ** 2;
+}
+
+function smoothSharedCentreline(points, toleranceMetres = 25) {
+  if (points.length <= 2) return [...points];
+  const projected = points.map(projectToMetres);
+  const keep = new Uint8Array(points.length);
+  keep[0] = 1;
+  keep[points.length - 1] = 1;
+  const ranges = [[0, points.length - 1]];
+  while (ranges.length) {
+    const [start, end] = ranges.pop();
+    let furthestIndex = -1;
+    let furthestDistance = 0;
+    for (let index = start + 1; index < end; index++) {
+      const distance = squaredDistanceToSegment(projected[index], projected[start], projected[end]);
+      if (distance > furthestDistance) {
+        furthestDistance = distance;
+        furthestIndex = index;
+      }
+    }
+    if (furthestIndex > -1 && furthestDistance > toleranceMetres ** 2) {
+      keep[furthestIndex] = 1;
+      ranges.push([start, furthestIndex], [furthestIndex, end]);
+    }
+  }
+  return points.filter((point, index) => keep[index]);
+}
+
+function sharedCorridorTolerance(zoom = map.getZoom()) {
+  const metresPerPixel = 156_543.03392 * Math.cos(MONGOLIA_CENTER[0] * Math.PI / 180) / (2 ** zoom);
+  return Math.max(25, metresPerPixel * .65);
+}
+
+function refreshSharedCorridorGeometry() {
+  const tolerance = sharedCorridorTolerance();
+  for (const day of state.days) {
+    day.layer?.eachLayer(layer => {
+      if (!layer.options.sharedCorridor || !layer.options.sharedSourcePoints) return;
+      const points = smoothSharedCentreline(layer.options.sharedSourcePoints, tolerance);
+      layer.setLatLngs(canonicalLatLngs(points, true));
+    });
+  }
+}
+
+function prepareDisplaySegments() {
+  if (!map.getPane("sharedCorridorPane")) {
+    map.createPane("sharedCorridorPane");
+    map.getPane("sharedCorridorPane").style.zIndex = "410";
+  }
+  for (const route of state.routes) {
+    route.displaySegments = route.segments.map(points => ({ points, shared: false }));
+  }
+  const tolerance = sharedCorridorTolerance();
+  for (const [firstDayKey, secondDayKey] of SHARED_CORRIDOR_PAIRS) {
+    const firstDay = state.days.find(day => day.dayKey === firstDayKey);
+    const secondDay = state.days.find(day => day.dayKey === secondDayKey);
+    if (!firstDay || !secondDay) continue;
+    const pairKey = `${firstDayKey}|${secondDayKey}`;
+    const secondGrid = corridorSegmentGrid(secondDay.routes.flatMap(route => route.segments));
+    const sharedCentreline = firstDay.routes.flatMap(route =>
+      route.segments.flatMap(points => splitDisplaySegment(points, secondGrid)).filter(piece => piece.shared).map(piece => ({
+        ...piece,
+        pairKey,
+        offsetSign: -1,
+        sourcePoints: [...piece.points],
+        points: smoothSharedCentreline(piece.points, tolerance)
+      }))
+    );
+    if (!sharedCentreline.length) continue;
+    firstDay.routes[0].displaySegments.push(...sharedCentreline);
+    secondDay.routes[0].displaySegments.push(...sharedCentreline.map(piece => ({
+        ...piece,
+        offsetSign: 1,
+        sourcePoints: piece.sourcePoints,
+        points: [...piece.points]
+    })));
+  }
+}
+
+function canonicalLatLngs(points, shared) {
+  const latLngs = points.map(point => [point.latitude, point.longitude]);
+  if (!shared || latLngs.length < 2) return latLngs;
+  const first = latLngs[0];
+  const last = latLngs[latLngs.length - 1];
+  if (first[1] > last[1] || (first[1] === last[1] && first[0] > last[0])) latLngs.reverse();
+  return latLngs;
+}
+
+function styleDayRoute(day, { opacity, weight }) {
+  day.layer.eachLayer(layer => {
+    const layerWeight = layer.options.sharedCorridor
+      ? (weight > 4.5 ? SHARED_CORRIDOR_HOVER_HALF_WEIGHT : SHARED_CORRIDOR_HALF_WEIGHT)
+      : weight;
+    layer.setStyle({ opacity, weight: layerWeight });
+    if (layer.options.sharedCorridor) layer.setOffset(layer.options.offsetSign * layerWeight * SHARED_CORRIDOR_OFFSET_RATIO);
   });
-  layer.on("click", event => {
+  day.displayOpacity = opacity;
+  day.displayWeight = weight;
+}
+
+function refreshRouteStyles() {
+  for (const day of state.days) {
+    let opacity = .92;
+    let weight = 4.5;
+    if (state.selectedRoute) {
+      const selected = day.dayKey === state.selectedRoute.dayKey;
+      opacity = selected ? 1 : .13;
+      weight = selected ? 7 : 4.5;
+    } else if (state.activeDay !== "all") {
+      opacity = day.dayKey === state.activeDay ? .95 : .16;
+    }
+    styleDayRoute(day, { opacity, weight });
+  }
+  setDayCalloutFocus(state.selectedRoute?.dayKey || state.activeDay);
+}
+
+function createDayRouteLayer(day) {
+  const group = L.featureGroup();
+  for (const route of day.routes) {
+    route.displayLayers = route.displaySegments.map(piece => {
+      const offsetSign = piece.offsetSign || 0;
+      const sharedWeight = SHARED_CORRIDOR_HALF_WEIGHT;
+      const sharedOffset = piece.shared ? offsetSign * sharedWeight * SHARED_CORRIDOR_OFFSET_RATIO : 0;
+      const layer = L.polyline(canonicalLatLngs(piece.points, piece.shared), {
+        pane: piece.shared ? "sharedCorridorPane" : "overlayPane",
+        color: day.color,
+        weight: piece.shared ? sharedWeight : 4.5,
+        opacity: .92,
+        offset: sharedOffset,
+        offsetSign,
+        sharedCorridor: piece.shared,
+        sharedPairKey: piece.pairKey || null,
+        sharedSourcePoints: piece.shared ? piece.sourcePoints : null,
+        smoothFactor: piece.shared ? 0 : 1,
+        lineCap: "round",
+        lineJoin: "round",
+        interactive: true,
+        className: `route-line route-${day.dayKey.replace(".", "-")}${piece.shared ? " shared-corridor" : ""}`
+      });
+      group.addLayer(layer);
+      return layer;
+    });
+    route.layer = group;
+  }
+  group.on("mouseover", () => styleDayRoute(day, { opacity: 1, weight: 7 }));
+  group.on("mouseout", refreshRouteStyles);
+  group.on("click", event => {
     L.DomEvent.stopPropagation(event);
-    selectRoute(route);
+    selectRoute(day);
   });
-  route.layer = layer;
+  group.addTo(map);
+  day.layer = group;
+  day.displayOpacity = .92;
+  day.displayWeight = 4.5;
+}
+
+function createDayCallouts() {
+  if (!map.getPane("dayCalloutPane")) {
+    map.createPane("dayCalloutPane");
+    map.getPane("dayCalloutPane").style.zIndex = "425";
+    map.getPane("dayCalloutPane").style.pointerEvents = "none";
+  }
+
+  state.days.forEach((day, index) => {
+    const points = day.points.filter(point => Number.isFinite(point.latitude) && Number.isFinite(point.longitude));
+    const anchor = points[Math.floor(points.length / 2)];
+    if (!anchor) return;
+    day.callout = L.marker([anchor.latitude, anchor.longitude], {
+      pane: "dayCalloutPane",
+      interactive: false,
+      icon: L.divIcon({
+        className: "day-callout",
+        html: `<span style="--day-color:${day.color}"><i></i>Day ${index + 1}</span>`,
+        iconSize: [72, 38],
+        iconAnchor: [36, 72]
+      })
+    }).addTo(map);
+  });
+}
+
+function setDayCalloutFocus(dayKey = "all") {
+  for (const day of state.days) {
+    day.callout?.setOpacity(dayKey === "all" || day.dayKey === dayKey ? 1 : .25);
+  }
+}
+
+function clearRouteDrawingStyles(day) {
+  day.layer.eachLayer(layer => {
+    const path = layer._path;
+    if (!path) return;
+    path.getAnimations?.().forEach(animation => animation.cancel());
+    path.style.strokeDasharray = "";
+    path.style.strokeDashoffset = "";
+  });
+}
+
+function removeJourneyVehicle() {
+  if (!state.journeyVehicle) return;
+  state.journeyVehicle.remove();
+  state.journeyVehicle = null;
+}
+
+function createJourneyVehicle() {
+  if (!map.getPane("journeyVehiclePane")) {
+    map.createPane("journeyVehiclePane");
+    map.getPane("journeyVehiclePane").style.zIndex = "440";
+    map.getPane("journeyVehiclePane").style.pointerEvents = "none";
+  }
+  removeJourneyVehicle();
+  state.journeyVehicle = L.marker(MONGOLIA_CENTER, {
+    pane: "journeyVehiclePane",
+    interactive: false,
+    keyboard: false,
+    icon: L.divIcon({
+      className: "journey-vehicle-icon",
+      iconSize: [48, 68],
+      iconAnchor: [24, 38],
+      html: `
+        <div class="journey-vehicle-stage" aria-hidden="true">
+          <span class="journey-vehicle-ground-shadow"></span>
+          <div class="journey-vehicle-upright">
+            <div class="journey-vehicle">
+              <svg viewBox="0 0 48 68" role="presentation">
+                <g class="journey-vehicle-wheels">
+                  <path d="M7 22l5-2 2 12-5 3z"/><path d="M8 45l5-2 2 13-5 3z"/>
+                  <path d="M36 22l5 3-1 12-5-3z"/><path d="M34 48l5 2-2 12-5-3z"/>
+                </g>
+                <path class="journey-vehicle-side" d="M31 13l10 10-2 32-10 9-3-35z"/>
+                <path class="journey-vehicle-front" d="M13 16l9-10 9 7-3 13-15 5-5-5z"/>
+                <path class="journey-vehicle-body" d="M13 16l9-10 9 7 7 13-3 29-10 9-13-8-4-30z"/>
+                <path class="journey-vehicle-hood" d="M11 17l11-8 8 6-3 11-14 4-5-5z"/>
+                <path class="journey-vehicle-glass" d="M14 31l4-12 10-3 7 11-3 9-15 3z"/>
+                <path class="journey-vehicle-roof" d="M17 39l15-3 2 15-8 9-11-6z"/>
+                <path class="journey-vehicle-side-glass" d="M35 28l4-3-1 12-4-1z"/>
+                <path class="journey-vehicle-detail" d="M13 31l4 8-2 15M32 36l3 19M12 46l23 9M18 19l10-3"/>
+                <path class="journey-vehicle-grille" d="M10 17l12-9 7 5-1.5 3-14.5 6z"/>
+                <g class="journey-vehicle-lights"><path d="M12 16l5-4 2 2-5 4z"/><path d="M23 8l5 4-2 2-5-4z"/></g>
+              </svg>
+            </div>
+          </div>
+        </div>`
+    })
+  }).addTo(map);
+  return state.journeyVehicle;
+}
+
+function svgPointAtLength(path, length) {
+  return path.getPointAtLength(Math.max(0, Math.min(path.getTotalLength(), length)));
+}
+
+function placeJourneyVehicle(item, progress) {
+  if (!state.journeyVehicle) return;
+  const routeLength = item.length * progress;
+  const tip = svgPointAtLength(item.path, routeLength);
+  const directionPoint = svgPointAtLength(item.path, progress < .02
+    ? Math.min(item.length, routeLength + 5)
+    : Math.max(0, routeLength - 5));
+  const deltaX = progress < .02 ? directionPoint.x - tip.x : tip.x - directionPoint.x;
+  const deltaY = progress < .02 ? directionPoint.y - tip.y : tip.y - directionPoint.y;
+  const heading = Math.atan2(deltaY, deltaX) * 180 / Math.PI + 90;
+  state.journeyVehicle.setLatLng(map.layerPointToLatLng(L.point(tip.x, tip.y)));
+  state.journeyVehicle.getElement()?.querySelector(".journey-vehicle-stage")
+    ?.style.setProperty("--vehicle-heading", `${heading}deg`);
+}
+
+function setJourneyLanding() {
+  const app = document.getElementById("app");
+  app.classList.add("journey-landing");
+  app.classList.remove("journey-started", "journey-tilted");
+  delete app.dataset.journeyAnimation;
+  state.journeyStarted = false;
+  state.journeyAnimating = false;
+  state.selectedRoute = null;
+  state.activeDay = "all";
+  removeJourneyVehicle();
+
+  for (const day of state.days) {
+    clearRouteDrawingStyles(day);
+    styleDayRoute(day, { opacity: 0, weight: 4.5 });
+    day.callout?.setOpacity(0);
+  }
+  map.setView(MONGOLIA_CENTER, 5, { animate: false });
+}
+
+function moveMapToDay(day, instant = false) {
+  const bounds = day.layer.getBounds();
+  if (!bounds.isValid()) return Promise.resolve();
+  if (instant || window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    map.fitBounds(bounds, { padding: [90, 90], maxZoom: 8, animate: false });
+    return Promise.resolve();
+  }
+
+  return new Promise(resolve => {
+    let finished = false;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      map.off("moveend", finish);
+      resolve();
+    };
+    map.once("moveend", finish);
+    map.flyToBounds(bounds, { padding: [90, 90], maxZoom: 8, duration: 1.35 });
+    window.setTimeout(finish, 1_800);
+  });
+}
+
+function animateRoutePath(item, duration, onProgress) {
+  return new Promise(resolve => {
+    const startedAt = performance.now();
+    const drawFrame = now => {
+      const elapsed = Math.min(1, (now - startedAt) / duration);
+      const progress = -(Math.cos(Math.PI * elapsed) - 1) / 2;
+      item.path.style.strokeDashoffset = `${item.length * (1 - progress)}`;
+      onProgress(progress);
+      if (elapsed < 1) requestAnimationFrame(drawFrame);
+      else resolve();
+    };
+    requestAnimationFrame(drawFrame);
+  });
+}
+
+async function startJourney({ instant = false } = {}) {
+  if (state.journeyStarted || state.journeyAnimating || !state.days.length) return;
+  state.journeyStarted = true;
+  state.journeyAnimating = true;
+  const app = document.getElementById("app");
+  app.classList.add("journey-started", "journey-tilted");
+  const firstDay = state.days[0];
+
+  try {
+    await moveMapToDay(firstDay, instant);
+    map.invalidateSize(false);
+
+    const paths = firstDay.layer.getLayers().map(layer => {
+      const path = layer._path;
+      if (!path) return null;
+      const length = Math.max(1, path.getTotalLength());
+      path.style.strokeDasharray = `${length} ${length}`;
+      path.style.strokeDashoffset = `${length}`;
+      return { layer, path, length };
+    }).filter(Boolean);
+
+    styleDayRoute(firstDay, { opacity: 1, weight: 5 });
+    createJourneyVehicle();
+    const totalLength = paths.reduce((total, item) => total + item.length, 0) || 1;
+    for (const item of paths) {
+      placeJourneyVehicle(item, 0);
+      const duration = instant ? 0 : Math.max(720, DAY_ONE_DRAW_DURATION * item.length / totalLength);
+      if (duration) await animateRoutePath(item, duration, progress => placeJourneyVehicle(item, progress));
+      else placeJourneyVehicle(item, 1);
+      item.path.style.strokeDasharray = "";
+      item.path.style.strokeDashoffset = "";
+    }
+
+    firstDay.callout?.setOpacity(1);
+    state.activeDay = firstDay.dayKey;
+    app.dataset.journeyAnimation = "complete";
+  } finally {
+    state.journeyAnimating = false;
+  }
+}
+
+function showFullJournal() {
+  const app = document.getElementById("app");
+  app.classList.remove("journey-landing", "journey-started", "journey-tilted");
+  delete app.dataset.journeyAnimation;
+  state.journeyStarted = false;
+  state.journeyAnimating = false;
+  state.selectedRoute = null;
+  state.activeDay = "all";
+  removeJourneyVehicle();
+  state.days.forEach(clearRouteDrawingStyles);
+  refreshRouteStyles();
 }
 
 function renderDayRail() {
@@ -429,12 +885,9 @@ function renderDayRail() {
 function selectDay(dayKey) {
   state.activeDay = dayKey;
   document.querySelectorAll("[data-day]").forEach(button => button.classList.toggle("active", button.dataset.day === dayKey));
-  for (const route of state.routes) {
-    const active = dayKey === "all" || route.dayKey === dayKey;
-    route.layer.setStyle({ opacity: active ? .95 : .16, weight: 4.5 });
-  }
-  const routes = dayKey === "all" ? state.routes : state.routes.filter(route => route.dayKey === dayKey);
-  const bounds = L.featureGroup(routes.map(route => route.layer)).getBounds();
+  refreshRouteStyles();
+  const days = dayKey === "all" ? state.days : state.days.filter(day => day.dayKey === dayKey);
+  const bounds = L.featureGroup(days.map(day => day.layer)).getBounds();
   if (bounds.isValid()) map.fitBounds(bounds, { padding: [70, 70], maxZoom: dayKey === "all" ? 7 : 10 });
   els["intro-card"].classList.add("hidden");
   if (dayKey === "all") {
@@ -445,13 +898,7 @@ function selectDay(dayKey) {
 }
 
 function highlightSelected(day) {
-  for (const item of state.routes) {
-    const selected = item.dayKey === day.dayKey;
-    item.layer.setStyle({
-      opacity: selected ? 1 : .13,
-      weight: selected ? 7 : 4.5
-    });
-  }
+  refreshRouteStyles();
 }
 
 function metric(label, value) {
@@ -496,13 +943,9 @@ function closePanel() {
   els["detail-panel"].classList.remove("open");
   els["detail-panel"].setAttribute("aria-hidden", "true");
   state.selectedRoute = null;
-  for (const route of state.routes) {
-    const active = state.activeDay === "all" || route.dayKey === state.activeDay;
-    route.layer.setStyle({
-      opacity: active ? .95 : .16,
-      weight: 4.5
-    });
-  }
+  state.activeDay = "all";
+  document.querySelectorAll("[data-day]").forEach(button => button.classList.toggle("active", button.dataset.day === "all"));
+  refreshRouteStyles();
 }
 
 function showToast(message) {
@@ -768,6 +1211,7 @@ function closeModal() {
 }
 
 function wireEvents() {
+  els["start-travel"].addEventListener("click", () => startJourney());
   els["explore-button"].addEventListener("click", () => selectDay("all"));
   els["reset-map"].addEventListener("click", () => selectDay("all"));
   document.querySelector(".brand").addEventListener("click", event => {
@@ -847,8 +1291,11 @@ async function initialise() {
     state.routes.filter(route => route.dayKey === day.key),
     builtInMedia[day.key] || []
   ));
-  state.routes.forEach(createRouteLayer);
-  state.fullBounds = L.featureGroup(state.routes.map(route => route.layer)).getBounds();
+  prepareDisplaySegments();
+  state.days.forEach(createDayRouteLayer);
+  map.on("zoomend", refreshSharedCorridorGeometry);
+  createDayCallouts();
+  state.fullBounds = L.featureGroup(state.days.map(day => day.layer)).getBounds();
   renderDayRail();
 
   const totalDistance = state.routes.reduce((sum, route) => sum + route.stats.distance, 0);
@@ -857,7 +1304,8 @@ async function initialise() {
   els["trip-days"].textContent = state.days.length;
   els["trip-day-word"].textContent = ["Zero", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine", "Ten"][state.days.length] || state.days.length;
   els["trip-points"].textContent = formatNumber(totalPoints);
-  if (import.meta.env.DEV) window.__tripJournal = { map, state, selectRoute, selectDay };
+  setJourneyLanding();
+  if (import.meta.env.DEV) window.__tripJournal = { map, state, selectRoute, selectDay, startJourney, showFullJournal };
   setTimeout(() => els["loading-screen"].classList.add("done"), 350);
 }
 
