@@ -1,7 +1,11 @@
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
 import "leaflet-polylineoffset";
+import * as THREE from "three";
+import { RoundedBoxGeometry } from "three/addons/geometries/RoundedBoxGeometry.js";
+import { GLTFLoader } from "../node_modules/three/examples/jsm/loaders/GLTFLoader.js";
 import worldAtlas from "world-atlas/countries-110m.json";
+import landCruiserModelUrl from "../toyota_land_cruiser_j200_2017.glb?url";
 import "./styles.css";
 import { tripContent } from "./content.js";
 
@@ -16,6 +20,19 @@ const pictureAssets = import.meta.glob("../Picture/**/*.{jpg,jpeg,png,webp,gif,a
   import: "default",
   eager: true
 });
+
+// Begin fetching the 10 MB vehicle while the landing view is visible. Keeping
+// the bytes (rather than a parsed scene) lets every journey create a fresh
+// Three.js hierarchy without showing the procedural fallback during decoding.
+const landCruiserModelData = fetch(landCruiserModelUrl)
+  .then(response => {
+    if (!response.ok) throw new Error(`Vehicle model request failed (${response.status})`);
+    return response.arrayBuffer();
+  })
+  .catch(error => {
+    console.warn("Land Cruiser model could not be prefetched.", error);
+    return null;
+  });
 
 const DAY_COLORS = ["#e85b2b", "#d6a321", "#23867a", "#ff2d8d", "#173f8f", "#bd4968", "#557a3e", "#b46831"];
 const MONGOLIA_CENTER = [46.8625, 103.8467];
@@ -39,6 +56,11 @@ const state = {
   journeyStarted: false,
   journeyAnimating: false,
   journeyVehicle: null,
+  journeyVehicle3d: null,
+  journeyVehicleAnchors: null,
+  journeyVehicleConnector: null,
+  journeyVehicleHeading: null,
+  journeyVehicleScreenPosition: null,
   page: 1,
   objectUrls: [],
   fullBounds: null,
@@ -629,6 +651,7 @@ function createDayRouteLayer(day) {
         sharedCorridor: piece.shared,
         sharedPairKey: piece.pairKey || null,
         sharedSourcePoints: piece.shared ? piece.sourcePoints : null,
+        playbackPoints: piece.points,
         smoothFactor: piece.shared ? 0 : 1,
         lineCap: "round",
         lineJoin: "round",
@@ -693,52 +716,377 @@ function clearRouteDrawingStyles(day) {
 }
 
 function removeJourneyVehicle() {
-  if (!state.journeyVehicle) return;
-  state.journeyVehicle.remove();
+  state.journeyVehicle3d?.dispose();
+  state.journeyVehicle3d = null;
+  Object.values(state.journeyVehicleAnchors || {}).forEach(anchor => anchor.remove());
+  state.journeyVehicleAnchors = null;
+  state.journeyVehicleConnector?.remove();
+  state.journeyVehicleConnector = null;
+  state.journeyVehicle?.remove();
   state.journeyVehicle = null;
+  state.journeyVehicleHeading = null;
+  state.journeyVehicleScreenPosition = null;
+}
+
+function taperedBoxGeometry(bottomWidth, bottomLength, topWidth, topLength, height) {
+  const bw = bottomWidth / 2;
+  const bl = bottomLength / 2;
+  const tw = topWidth / 2;
+  const tl = topLength / 2;
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute("position", new THREE.Float32BufferAttribute([
+    -bw, 0, -bl, bw, 0, -bl, bw, 0, bl, -bw, 0, bl,
+    -tw, height, -tl, tw, height, -tl, tw, height, tl, -tw, height, tl
+  ], 3));
+  geometry.setIndex([
+    0, 2, 1, 0, 3, 2,
+    4, 5, 6, 4, 6, 7,
+    0, 1, 5, 0, 5, 4,
+    1, 2, 6, 1, 6, 5,
+    2, 3, 7, 2, 7, 6,
+    3, 0, 4, 3, 4, 7
+  ]);
+  geometry.computeVertexNormals();
+  return geometry;
+}
+
+function createJourneyVehicle3d(canvas, fallback) {
+  try {
+    const renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true, powerPreference: "high-performance" });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setSize(132, 132, false);
+    renderer.setClearColor(0x000000, 0);
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.08;
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(28, 1, .1, 100);
+    // Match the apparent viewing elevation of the CSS-tilted map so the car
+    // reads as resting on the map plane instead of being filmed from the side.
+    camera.position.set(0, 10.8, 7.4);
+    camera.lookAt(0, .48, 0);
+
+    scene.add(new THREE.HemisphereLight(0xf5fbf8, 0x53605a, 2.2));
+    const keyLight = new THREE.DirectionalLight(0xffffff, 4.2);
+    keyLight.position.set(-4, 10, -2);
+    keyLight.castShadow = true;
+    keyLight.shadow.mapSize.set(512, 512);
+    keyLight.shadow.camera.left = -5;
+    keyLight.shadow.camera.right = 5;
+    keyLight.shadow.camera.top = 5;
+    keyLight.shadow.camera.bottom = -5;
+    scene.add(keyLight);
+
+    const paint = new THREE.MeshPhysicalMaterial({ color: 0xb9c1bf, metalness: .42, roughness: .28, clearcoat: .72, clearcoatRoughness: .2 });
+    const paintLight = new THREE.MeshPhysicalMaterial({ color: 0xdbe0df, metalness: .36, roughness: .25, clearcoat: .78, clearcoatRoughness: .17 });
+    const darkTrim = new THREE.MeshStandardMaterial({ color: 0x26302d, metalness: .15, roughness: .65 });
+    const glass = new THREE.MeshPhysicalMaterial({ color: 0x344e54, metalness: .15, roughness: .12, clearcoat: 1 });
+    const tireMaterial = new THREE.MeshStandardMaterial({ color: 0x151918, roughness: .88 });
+    const hubMaterial = new THREE.MeshStandardMaterial({ color: 0x8d9794, metalness: .72, roughness: .25 });
+    const headlightMaterial = new THREE.MeshStandardMaterial({ color: 0xffed9d, emissive: 0xffd35c, emissiveIntensity: 1.4 });
+    const tailLightMaterial = new THREE.MeshStandardMaterial({ color: 0xa9271f, emissive: 0x5f0804, emissiveIntensity: .8 });
+
+    const vehicle = new THREE.Group();
+    const vehicleBody = new THREE.Group();
+    const wheels = [];
+    const frontWheelPivots = [];
+    vehicle.add(vehicleBody);
+    scene.add(vehicle);
+
+    const addMesh = (geometry, material, position, rotation = null) => {
+      const mesh = new THREE.Mesh(geometry, material);
+      mesh.position.set(...position);
+      if (rotation) mesh.rotation.set(...rotation);
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      vehicleBody.add(mesh);
+      return mesh;
+    };
+
+    addMesh(new RoundedBoxGeometry(2.28, .5, 4.48, 4, .13), paint, [0, .72, 0]);
+    addMesh(new RoundedBoxGeometry(2.12, .22, 4.16, 3, .08), paintLight, [0, 1.02, 0]);
+    addMesh(new RoundedBoxGeometry(1.82, .22, 1.22, 3, .09), paintLight, [0, 1.22, -1.38], [-.07, 0, 0]);
+    addMesh(taperedBoxGeometry(1.84, 2.34, 1.46, 1.55, .82), paint, [0, 1.08, .18]);
+    addMesh(new RoundedBoxGeometry(1.43, .12, 1.5, 3, .055), paintLight, [0, 1.94, .19]);
+
+    addMesh(new THREE.BoxGeometry(1.45, .52, .055), glass, [0, 1.57, -.64], [-.36, 0, 0]);
+    addMesh(new THREE.BoxGeometry(1.45, .46, .055), glass, [0, 1.55, 1.02], [.34, 0, 0]);
+    addMesh(new THREE.BoxGeometry(.055, .47, 1.34), glass, [-.79, 1.57, .2], [0, 0, -.16]);
+    addMesh(new THREE.BoxGeometry(.055, .47, 1.34), glass, [.79, 1.57, .2], [0, 0, .16]);
+
+    addMesh(new THREE.BoxGeometry(2.34, .24, .24), darkTrim, [0, .72, -2.23]);
+    addMesh(new THREE.BoxGeometry(2.34, .24, .24), darkTrim, [0, .72, 2.23]);
+    for (const x of [-.69, .69]) {
+      addMesh(new THREE.BoxGeometry(.42, .2, .09), headlightMaterial, [x, 1.04, -2.18]);
+      addMesh(new THREE.BoxGeometry(.43, .2, .09), tailLightMaterial, [x, 1.03, 2.18]);
+    }
+
+    const wheelGeometry = new THREE.CylinderGeometry(.47, .47, .42, 24);
+    wheelGeometry.rotateZ(Math.PI / 2);
+    const hubGeometry = new THREE.CylinderGeometry(.2, .2, .445, 20);
+    hubGeometry.rotateZ(Math.PI / 2);
+    for (const x of [-1.18, 1.18]) {
+      for (const z of [-1.4, 1.4]) {
+        const steeringPivot = new THREE.Group();
+        steeringPivot.position.set(x, .48, z);
+        vehicleBody.add(steeringPivot);
+        if (z < 0) frontWheelPivots.push(steeringPivot);
+
+        const rollingWheel = new THREE.Group();
+        steeringPivot.add(rollingWheel);
+        const tire = new THREE.Mesh(wheelGeometry, tireMaterial);
+        const hub = new THREE.Mesh(hubGeometry, hubMaterial);
+        tire.castShadow = tire.receiveShadow = true;
+        hub.castShadow = hub.receiveShadow = true;
+        rollingWheel.add(tire, hub);
+        wheels.push(rollingWheel);
+      }
+    }
+
+    const shadow = new THREE.Mesh(new THREE.PlaneGeometry(6, 6), new THREE.ShadowMaterial({ color: 0x18201c, opacity: .22 }));
+    shadow.rotation.x = -Math.PI / 2;
+    shadow.position.y = .01;
+    shadow.receiveShadow = true;
+    scene.add(shadow);
+
+    let wheelAngle = 0;
+    let displayedHeading = 0;
+    let hasHeading = false;
+    let lastUpdateTime = 0;
+    let bodyRoll = 0;
+    let bodyPitch = 0;
+    let steeringAngle = 0;
+    let displayedSpeedKph = 0;
+    let disposed = false;
+    const rearGroundAnchor = new THREE.Vector3(0, .04, 1.35);
+
+    const disposeObjectResources = object => {
+      object.traverse(child => {
+        child.geometry?.dispose();
+        const materials = Array.isArray(child.material) ? child.material : [child.material];
+        materials.filter(Boolean).forEach(material => {
+          Object.values(material).forEach(value => {
+            if (value?.isTexture) value.dispose();
+          });
+          material.dispose();
+        });
+      });
+    };
+
+    const modelReady = landCruiserModelData
+      .then(data => {
+        if (!data) throw new Error("Vehicle model data is unavailable");
+        return new GLTFLoader().parseAsync(data.slice(0), "");
+      })
+      .then(gltf => {
+        if (disposed) {
+          disposeObjectResources(gltf.scene);
+          return;
+        }
+
+        vehicleBody.children.forEach(disposeObjectResources);
+        vehicleBody.clear();
+        wheels.length = 0;
+        frontWheelPivots.length = 0;
+
+        const model = gltf.scene;
+        const modelPivot = new THREE.Group();
+        modelPivot.name = "LandCruiserModelPivot";
+        model.name = "ToyotaLandCruiserJ2002017";
+
+        model.updateMatrixWorld(true);
+        const initialBounds = new THREE.Box3().setFromObject(model);
+        const initialSize = initialBounds.getSize(new THREE.Vector3());
+        const footprint = Math.max(initialSize.x, initialSize.z);
+        const modelScale = footprint > 0 ? 4.55 / footprint : 1;
+        model.scale.multiplyScalar(modelScale);
+        model.updateMatrixWorld(true);
+
+        const scaledBounds = new THREE.Box3().setFromObject(model);
+        const scaledCenter = scaledBounds.getCenter(new THREE.Vector3());
+        model.position.set(-scaledCenter.x, -scaledBounds.min.y + .045, -scaledCenter.z);
+
+        // The downloaded Sketchfab model faces +Z. The journey renderer uses -Z
+        // as the vehicle's nose so that its existing route heading remains correct.
+        modelPivot.rotation.y = Math.PI;
+        modelPivot.add(model);
+        vehicleBody.add(modelPivot);
+
+        const maxAnisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+        model.traverse(object => {
+          if (!object.isMesh) return;
+          object.castShadow = true;
+          object.receiveShadow = true;
+          const materials = Array.isArray(object.material) ? object.material : [object.material];
+          materials.filter(Boolean).forEach(material => {
+            Object.values(material).forEach(value => {
+              if (value?.isTexture) value.anisotropy = maxAnisotropy;
+            });
+          });
+        });
+
+        // The downloaded model has no wheel rig and uses generic mesh names.
+        // Locate its four tire meshes by their circular proportions, then move
+        // every nearby wheel component under a proper steer/roll hierarchy.
+        modelPivot.updateWorldMatrix(true, true);
+        const pivotInverse = new THREE.Matrix4().copy(modelPivot.matrixWorld).invert();
+        const wheelEntries = [];
+        model.traverse(object => {
+          if (!object.isMesh || !object.geometry) return;
+          object.geometry.computeBoundingBox();
+          const relativeMatrix = new THREE.Matrix4().multiplyMatrices(pivotInverse, object.matrixWorld);
+          const bounds = object.geometry.boundingBox.clone().applyMatrix4(relativeMatrix);
+          const size = bounds.getSize(new THREE.Vector3());
+          const center = bounds.getCenter(new THREE.Vector3());
+          const materials = Array.isArray(object.material) ? object.material : [object.material];
+          wheelEntries.push({ object, size, center, materialNames: materials.filter(Boolean).map(material => material.name) });
+        });
+
+        const tireEntries = wheelEntries
+          .filter(entry =>
+            entry.materialNames.includes("Material__1388") &&
+            entry.size.y > .55 && entry.size.z > .55 && entry.size.x < .4 &&
+            Math.abs(entry.size.y - entry.size.z) < .12
+          )
+          .sort((first, second) => second.size.y * second.size.z - first.size.y * first.size.z)
+          .slice(0, 4);
+
+        for (const tireEntry of tireEntries) {
+          const steeringPivot = new THREE.Group();
+          const rollingPivot = new THREE.Group();
+          steeringPivot.name = `WheelSteer_${wheels.length + 1}`;
+          rollingPivot.name = `WheelRoll_${wheels.length + 1}`;
+          steeringPivot.position.copy(tireEntry.center);
+          steeringPivot.userData.steeringDirection = -1;
+          steeringPivot.add(rollingPivot);
+          modelPivot.add(steeringPivot);
+          modelPivot.updateWorldMatrix(true, true);
+
+          const parts = wheelEntries.filter(entry =>
+            entry.center.distanceTo(tireEntry.center) < .52 &&
+            entry.size.x < .46 && entry.size.y < .9 && entry.size.z < .9
+          );
+          parts.forEach(entry => rollingPivot.attach(entry.object));
+          wheels.push(rollingPivot);
+          // In model-pivot space +Z is the nose; the parent rotates it to the
+          // renderer's -Z convention.
+          if (tireEntry.center.z > 0) frontWheelPivots.push(steeringPivot);
+        }
+
+        canvas.dataset.vehicleModel = "land-cruiser-j200-2017";
+        canvas.dataset.wheelCount = String(wheels.length);
+
+        renderer.render(scene, camera);
+      })
+      .catch(error => {
+        console.warn("Land Cruiser model could not be loaded; retaining the procedural vehicle fallback.", error);
+      });
+
+    const update = (targetHeading = displayedHeading, time = performance.now(), driving = false, travelPixels = 0, speedKph = 0, steeringTarget = null) => {
+      const deltaTime = lastUpdateTime ? Math.min(.05, Math.max(.001, (time - lastUpdateTime) / 1000)) : 1 / 60;
+      if (!hasHeading) {
+        displayedHeading = targetHeading;
+        hasHeading = true;
+      }
+      const headingError = THREE.MathUtils.degToRad(((targetHeading - displayedHeading + 540) % 360) - 180);
+      const targetSpeedKph = driving ? THREE.MathUtils.clamp(speedKph, 0, 140) : 0;
+      const previousSpeedKph = displayedSpeedKph;
+      displayedSpeedKph += (targetSpeedKph - displayedSpeedKph) * (1 - Math.exp(-deltaTime * 3.2));
+      const speedInfluence = THREE.MathUtils.clamp(displayedSpeedKph / 105, 0, 1);
+      const yawResponse = 1 - Math.exp(-deltaTime * THREE.MathUtils.lerp(7.5, 6, speedInfluence));
+      const maximumYawRate = THREE.MathUtils.lerp(1.8, 1.35, speedInfluence);
+      const yawStep = driving
+        ? THREE.MathUtils.clamp(headingError * yawResponse, -maximumYawRate * deltaTime, maximumYawRate * deltaTime)
+        : headingError;
+      displayedHeading += THREE.MathUtils.radToDeg(yawStep);
+
+      const yawRate = yawStep / deltaTime;
+      const steeringResponse = 1 - Math.exp(-deltaTime * 8);
+      const bodyResponse = 1 - Math.exp(-deltaTime * 5);
+      const targetSteering = driving
+        ? THREE.MathUtils.clamp(Number.isFinite(steeringTarget) ? steeringTarget : headingError * 1.15, -.36, .36)
+        : 0;
+      const targetRoll = driving ? THREE.MathUtils.clamp(-yawRate * speedInfluence * .035, -.035, .035) : 0;
+      const accelerationKphPerSecond = (displayedSpeedKph - previousSpeedKph) / deltaTime;
+      const targetPitch = driving ? THREE.MathUtils.clamp(-accelerationKphPerSecond * .00005, -.02, .02) : 0;
+
+      steeringAngle += (targetSteering - steeringAngle) * steeringResponse;
+      bodyRoll += (targetRoll - bodyRoll) * bodyResponse;
+      bodyPitch += (targetPitch - bodyPitch) * bodyResponse;
+      vehicle.rotation.y = THREE.MathUtils.degToRad(-displayedHeading);
+      vehicle.position.y = .06;
+      vehicleBody.rotation.z = bodyRoll;
+      vehicleBody.rotation.x = bodyPitch;
+      frontWheelPivots.forEach(pivot => {
+        pivot.rotation.y = steeringAngle * (pivot.userData.steeringDirection || 1);
+      });
+      if (driving) wheelAngle -= Math.min(24, travelPixels) / 9;
+      wheels.forEach(wheel => { wheel.rotation.x = wheelAngle; });
+      canvas.dataset.wheelAngle = wheelAngle.toFixed(3);
+      canvas.dataset.speedKph = displayedSpeedKph.toFixed(1);
+      canvas.dataset.heading = displayedHeading.toFixed(2);
+      canvas.dataset.steering = THREE.MathUtils.radToDeg(steeringAngle).toFixed(2);
+      renderer.render(scene, camera);
+      lastUpdateTime = time;
+
+      // Project a real point beneath the rear axle into the canvas. The model
+      // rotates inside the canvas, so this attachment point cannot be a fixed
+      // CSS offset if the route is to remain visibly connected at every yaw.
+      const projectedAnchor = vehicle.localToWorld(rearGroundAnchor.clone()).project(camera);
+      const canvasAnchorX = (projectedAnchor.x * .5 + .5) * 132;
+      const canvasAnchorY = (-projectedAnchor.y * .5 + .5) * 132;
+      const stageScale = 1.12;
+      const stageOriginX = 66;
+      const stageOriginY = 132 * .72;
+      const attachment = {
+        x: stageOriginX + (canvasAnchorX - stageOriginX) * stageScale,
+        y: stageOriginY + (canvasAnchorY - stageOriginY) * stageScale
+      };
+      canvas.dataset.anchorX = attachment.x.toFixed(2);
+      canvas.dataset.anchorY = attachment.y.toFixed(2);
+      return attachment;
+    };
+    update(0, 0, false);
+
+    return {
+      update,
+      ready: modelReady,
+      dispose() {
+        disposed = true;
+        disposeObjectResources(scene);
+        renderer.dispose();
+        renderer.forceContextLoss?.();
+      }
+    };
+  } catch (error) {
+    console.warn("WebGL vehicle unavailable; using the basic vehicle fallback.", error);
+    canvas.hidden = true;
+    fallback.hidden = false;
+    return { update() {}, dispose() {} };
+  }
 }
 
 function createJourneyVehicle() {
-  if (!map.getPane("journeyVehiclePane")) {
-    map.createPane("journeyVehiclePane");
-    map.getPane("journeyVehiclePane").style.zIndex = "440";
-    map.getPane("journeyVehiclePane").style.pointerEvents = "none";
-  }
   removeJourneyVehicle();
-  state.journeyVehicle = L.marker(MONGOLIA_CENTER, {
-    pane: "journeyVehiclePane",
-    interactive: false,
-    keyboard: false,
-    icon: L.divIcon({
-      className: "journey-vehicle-icon",
-      iconSize: [48, 68],
-      iconAnchor: [24, 38],
-      html: `
-        <div class="journey-vehicle-stage" aria-hidden="true">
-          <span class="journey-vehicle-ground-shadow"></span>
-          <div class="journey-vehicle-upright">
-            <div class="journey-vehicle">
-              <svg viewBox="0 0 48 68" role="presentation">
-                <g class="journey-vehicle-wheels">
-                  <path d="M7 22l5-2 2 12-5 3z"/><path d="M8 45l5-2 2 13-5 3z"/>
-                  <path d="M36 22l5 3-1 12-5-3z"/><path d="M34 48l5 2-2 12-5-3z"/>
-                </g>
-                <path class="journey-vehicle-side" d="M31 13l10 10-2 32-10 9-3-35z"/>
-                <path class="journey-vehicle-front" d="M13 16l9-10 9 7-3 13-15 5-5-5z"/>
-                <path class="journey-vehicle-body" d="M13 16l9-10 9 7 7 13-3 29-10 9-13-8-4-30z"/>
-                <path class="journey-vehicle-hood" d="M11 17l11-8 8 6-3 11-14 4-5-5z"/>
-                <path class="journey-vehicle-glass" d="M14 31l4-12 10-3 7 11-3 9-15 3z"/>
-                <path class="journey-vehicle-roof" d="M17 39l15-3 2 15-8 9-11-6z"/>
-                <path class="journey-vehicle-side-glass" d="M35 28l4-3-1 12-4-1z"/>
-                <path class="journey-vehicle-detail" d="M13 31l4 8-2 15M32 36l3 19M12 46l23 9M18 19l10-3"/>
-                <path class="journey-vehicle-grille" d="M10 17l12-9 7 5-1.5 3-14.5 6z"/>
-                <g class="journey-vehicle-lights"><path d="M12 16l5-4 2 2-5 4z"/><path d="M23 8l5 4-2 2-5-4z"/></g>
-              </svg>
-            </div>
-          </div>
-        </div>`
-    })
-  }).addTo(map);
+  const vehicle = document.createElement("div");
+  vehicle.className = "journey-vehicle-icon journey-vehicle-overlay";
+  vehicle.setAttribute("aria-hidden", "true");
+  vehicle.innerHTML = `
+    <div class="journey-vehicle-stage">
+      <div class="journey-vehicle">
+        <canvas class="journey-vehicle-canvas" width="132" height="132"></canvas>
+        <span class="journey-vehicle-fallback" hidden>◆</span>
+      </div>
+    </div>`;
+  document.getElementById("app").appendChild(vehicle);
+  state.journeyVehicle = vehicle;
+  state.journeyVehicle3d = createJourneyVehicle3d(
+    vehicle.querySelector(".journey-vehicle-canvas"),
+    vehicle.querySelector(".journey-vehicle-fallback")
+  );
   return state.journeyVehicle;
 }
 
@@ -746,19 +1094,268 @@ function svgPointAtLength(path, length) {
   return path.getPointAtLength(Math.max(0, Math.min(path.getTotalLength(), length)));
 }
 
-function placeJourneyVehicle(item, progress) {
+function createRoutePlayback(points = []) {
+  const samples = [];
+  let previousPoint = null;
+  let cumulativeDistanceKm = 0;
+
+  for (const point of points) {
+    if (!Number.isFinite(point.latitude) || !Number.isFinite(point.longitude)) continue;
+    if (previousPoint) cumulativeDistanceKm += haversine(previousPoint, point);
+    previousPoint = point;
+
+    const timeMs = Date.parse(point.time);
+    if (!Number.isFinite(timeMs)) continue;
+    const previousSample = samples[samples.length - 1];
+    if (previousSample && timeMs <= previousSample.timeMs) {
+      if (timeMs === previousSample.timeMs) previousSample.distanceKm = cumulativeDistanceKm;
+      continue;
+    }
+    samples.push({ timeMs, distanceKm: cumulativeDistanceKm, speedKph: 0 });
+  }
+
+  if (samples.length < 2) return null;
+  const totalDistanceKm = samples[samples.length - 1].distanceKm - samples[0].distanceKm;
+  const durationMs = samples[samples.length - 1].timeMs - samples[0].timeMs;
+  if (!(totalDistanceKm > 0) || !(durationMs > 0)) return null;
+
+  // A roughly one-minute symmetric window removes GPS speed spikes without
+  // erasing genuine stops and slower road sections.
+  const smoothingRadius = 15;
+  samples.forEach((sample, index) => {
+    const before = samples[Math.max(0, index - smoothingRadius)];
+    const after = samples[Math.min(samples.length - 1, index + smoothingRadius)];
+    const hours = (after.timeMs - before.timeMs) / 3_600_000;
+    sample.speedKph = hours > 0
+      ? THREE.MathUtils.clamp((after.distanceKm - before.distanceKm) / hours, 0, 140)
+      : 0;
+  });
+
+  return {
+    samples,
+    startTimeMs: samples[0].timeMs,
+    durationMs,
+    startDistanceKm: samples[0].distanceKm,
+    totalDistanceKm
+  };
+}
+
+function routePlaybackAt(profile, elapsedFraction) {
+  if (!profile) return null;
+  const fraction = THREE.MathUtils.clamp(elapsedFraction, 0, 1);
+  const targetTime = profile.startTimeMs + profile.durationMs * fraction;
+  const samples = profile.samples;
+  let low = 0;
+  let high = samples.length - 1;
+  while (low + 1 < high) {
+    const middle = (low + high) >> 1;
+    if (samples[middle].timeMs <= targetTime) low = middle;
+    else high = middle;
+  }
+
+  const before = samples[low];
+  const after = samples[Math.min(samples.length - 1, low + 1)];
+  const interval = after.timeMs - before.timeMs;
+  const localProgress = interval > 0 ? THREE.MathUtils.clamp((targetTime - before.timeMs) / interval, 0, 1) : 0;
+  const distanceKm = THREE.MathUtils.lerp(before.distanceKm, after.distanceKm, localProgress) - profile.startDistanceKm;
+  return {
+    progress: THREE.MathUtils.clamp(distanceKm / profile.totalDistanceKm, 0, 1),
+    distanceKm,
+    speedKph: THREE.MathUtils.lerp(before.speedKph, after.speedKph, localProgress)
+  };
+}
+
+function smoothPathPoint(path, length, radius) {
+  const totalLength = path.getTotalLength();
+  const clampedLength = THREE.MathUtils.clamp(length, 0, totalLength);
+  const rawPoint = svgPointAtLength(path, clampedLength);
+  if (!(radius > 0) || clampedLength === 0 || clampedLength === totalLength) return rawPoint;
+
+  let weightedX = 0;
+  let weightedY = 0;
+  let totalWeight = 0;
+  const weights = [1, 2, 3, 4, 5, 4, 3, 2, 1];
+  weights.forEach((weight, index) => {
+    const offset = (index - 4) / 4 * radius;
+    const point = svgPointAtLength(path, clampedLength + offset);
+    weightedX += point.x * weight;
+    weightedY += point.y * weight;
+    totalWeight += weight;
+  });
+
+  // Preserve the exact endpoints and blend into the smoothed trajectory. This
+  // removes GPS micro-zigzags without making the car jump at start or finish.
+  const edgeRatio = THREE.MathUtils.clamp(Math.min(clampedLength, totalLength - clampedLength) / radius, 0, 1);
+  const blend = edgeRatio * edgeRatio * (3 - 2 * edgeRatio);
+  return {
+    x: THREE.MathUtils.lerp(rawPoint.x, weightedX / totalWeight, blend),
+    y: THREE.MathUtils.lerp(rawPoint.y, weightedY / totalWeight, blend)
+  };
+}
+
+function criticallyDampedProgress(current, target, velocity, smoothTime, deltaTime) {
+  const angularFrequency = 2 / Math.max(.05, smoothTime);
+  const displacement = current - target;
+  const decay = Math.exp(-angularFrequency * deltaTime);
+  const step = (velocity + angularFrequency * displacement) * deltaTime;
+  const nextVelocity = (velocity - angularFrequency * step) * decay;
+  const nextValue = target + (displacement + step) * decay;
+  return {
+    value: THREE.MathUtils.clamp(nextValue, current, target),
+    velocity: Math.max(0, nextVelocity)
+  };
+}
+
+function journeyScreenAnchors(path, points) {
+  const svg = path.ownerSVGElement;
+  if (!svg) return null;
+  const existingAnchors = state.journeyVehicleAnchors;
+  if (!existingAnchors || existingAnchors.tip.ownerSVGElement !== svg) {
+    Object.values(existingAnchors || {}).forEach(anchor => anchor.remove());
+    state.journeyVehicleAnchors = Object.fromEntries(Object.keys(points).map(key => {
+      const anchor = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+      anchor.classList.add("journey-vehicle-anchor");
+      anchor.setAttribute("r", ".2");
+      svg.appendChild(anchor);
+      return [key, anchor];
+    }));
+  } else {
+    Object.keys(points).forEach(key => {
+      if (state.journeyVehicleAnchors[key]) return;
+      const anchor = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+      anchor.classList.add("journey-vehicle-anchor");
+      anchor.setAttribute("r", ".2");
+      svg.appendChild(anchor);
+      state.journeyVehicleAnchors[key] = anchor;
+    });
+  }
+
+  return Object.fromEntries(Object.entries(points).map(([key, point]) => {
+    const anchor = state.journeyVehicleAnchors[key];
+    anchor.setAttribute("cx", point.x);
+    anchor.setAttribute("cy", point.y);
+    const bounds = anchor.getBoundingClientRect();
+    return [key, {
+      x: bounds.left + bounds.width / 2,
+      y: bounds.top + bounds.height / 2
+    }];
+  }));
+}
+
+function updateJourneyTrailConnector(item, rawTip, carTip, rawBehind, carRear, carFront) {
+  const svg = item.path.ownerSVGElement;
+  if (!svg) return;
+  if (!state.journeyVehicleConnector || state.journeyVehicleConnector.ownerSVGElement !== svg) {
+    state.journeyVehicleConnector?.remove();
+    state.journeyVehicleConnector = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    state.journeyVehicleConnector.classList.add("journey-vehicle-connector");
+    state.journeyVehicleConnector.setAttribute("fill", "none");
+    state.journeyVehicleConnector.setAttribute("stroke-linecap", "round");
+    state.journeyVehicleConnector.setAttribute("stroke-linejoin", "round");
+    state.journeyVehicleConnector.setAttribute("pointer-events", "none");
+    svg.appendChild(state.journeyVehicleConnector);
+  }
+
+  const connector = state.journeyVehicleConnector;
+  connector.setAttribute("stroke", item.path.getAttribute("stroke") || getComputedStyle(item.path).stroke);
+  connector.setAttribute("stroke-width", item.path.getAttribute("stroke-width") || "5");
+  connector.setAttribute("opacity", item.path.getAttribute("stroke-opacity") || "1");
+
+  const separation = Math.hypot(carTip.x - rawTip.x, carTip.y - rawTip.y);
+  if (separation < .15) {
+    connector.setAttribute("d", `M ${rawTip.x} ${rawTip.y} L ${carTip.x} ${carTip.y}`);
+    return;
+  }
+
+  const normalise = (x, y, fallbackX, fallbackY) => {
+    const length = Math.hypot(x, y);
+    if (length > .001) return { x: x / length, y: y / length };
+    const fallbackLength = Math.max(.001, Math.hypot(fallbackX, fallbackY));
+    return { x: fallbackX / fallbackLength, y: fallbackY / fallbackLength };
+  };
+  const carDirection = normalise(carFront.x - carRear.x, carFront.y - carRear.y, carTip.x - rawTip.x, carTip.y - rawTip.y);
+  const routeDirection = normalise(rawTip.x - rawBehind.x, rawTip.y - rawBehind.y, carDirection.x, carDirection.y);
+  const handle = Math.min(16, separation * .48);
+  const firstControl = {
+    x: rawTip.x + routeDirection.x * handle,
+    y: rawTip.y + routeDirection.y * handle
+  };
+  const secondControl = {
+    x: carTip.x - carDirection.x * handle,
+    y: carTip.y - carDirection.y * handle
+  };
+  connector.setAttribute(
+    "d",
+    `M ${rawTip.x} ${rawTip.y} C ${firstControl.x} ${firstControl.y}, ${secondControl.x} ${secondControl.y}, ${carTip.x} ${carTip.y}`
+  );
+}
+
+function placeJourneyVehicle(item, progress, motion = {}, frameTime = performance.now()) {
   if (!state.journeyVehicle) return;
   const routeLength = item.length * progress;
-  const tip = svgPointAtLength(item.path, routeLength);
-  const directionPoint = svgPointAtLength(item.path, progress < .02
-    ? Math.min(item.length, routeLength + 5)
-    : Math.max(0, routeLength - 5));
-  const deltaX = progress < .02 ? directionPoint.x - tip.x : tip.x - directionPoint.x;
-  const deltaY = progress < .02 ? directionPoint.y - tip.y : tip.y - directionPoint.y;
-  const heading = Math.atan2(deltaY, deltaX) * 180 / Math.PI + 90;
-  state.journeyVehicle.setLatLng(map.layerPointToLatLng(L.point(tip.x, tip.y)));
-  state.journeyVehicle.getElement()?.querySelector(".journey-vehicle-stage")
-    ?.style.setProperty("--vehicle-heading", `${heading}deg`);
+  const speedKph = Number.isFinite(motion.speedKph) ? motion.speedKph : 0;
+  const trajectoryRadius = THREE.MathUtils.clamp(20 + speedKph * .2, 20, 44);
+  const rawTip = svgPointAtLength(item.path, routeLength);
+  const rawBehind = svgPointAtLength(item.path, routeLength - 18);
+  const tip = smoothPathPoint(item.path, routeLength, trajectoryRadius);
+  // A car looks farther ahead as it speeds up. The deliberately longer range
+  // stops the steering controller from chasing every short GPX segment.
+  const halfWheelbase = THREE.MathUtils.clamp(20 + speedKph * .05, 20, 26);
+  const lookAheadDistance = THREE.MathUtils.clamp(58 + speedKph * .42, 58, 104);
+  const rearSample = smoothPathPoint(item.path, routeLength - halfWheelbase, trajectoryRadius);
+  const frontSample = smoothPathPoint(item.path, routeLength + halfWheelbase, trajectoryRadius);
+  const lookAhead = smoothPathPoint(item.path, routeLength + lookAheadDistance, trajectoryRadius);
+  const screen = journeyScreenAnchors(item.path, { tip, rearSample, frontSample, lookAhead });
+  if (!screen) return;
+
+  // The body follows the averaged wheelbase tangent. The farther look-ahead
+  // point controls only the front-wheel steering, as it would on a real car.
+  let deltaX = screen.frontSample.x - screen.rearSample.x;
+  let deltaY = screen.frontSample.y - screen.rearSample.y;
+  if (Math.hypot(deltaX, deltaY) < 1) {
+    deltaX = screen.tip.x - screen.rearSample.x;
+    deltaY = screen.tip.y - screen.rearSample.y;
+  }
+  const rawHeading = Math.atan2(deltaY, deltaX) * 180 / Math.PI + 90;
+  const lookAheadX = screen.lookAhead.x - screen.tip.x;
+  const lookAheadY = screen.lookAhead.y - screen.tip.y;
+  const lookAheadPixels = Math.max(1, Math.hypot(lookAheadX, lookAheadY));
+  const tangentBearing = Math.atan2(deltaY, deltaX);
+  const lookAheadBearing = Math.atan2(lookAheadY, lookAheadX);
+  const bearingError = Math.atan2(
+    Math.sin(lookAheadBearing - tangentBearing),
+    Math.cos(lookAheadBearing - tangentBearing)
+  );
+  const curvature = 2 * Math.sin(bearingError) / lookAheadPixels;
+  const steeringTarget = Math.atan(44 * curvature);
+  updateJourneyTrailConnector(item, rawTip, tip, rawBehind, rearSample, frontSample);
+  if (state.journeyVehicleHeading === null) state.journeyVehicleHeading = rawHeading;
+  else {
+    const shortestTurn = ((rawHeading - state.journeyVehicleHeading + 540) % 360) - 180;
+    state.journeyVehicleHeading += shortestTurn;
+  }
+  const screenPosition = screen.tip;
+  const travelPixels = state.journeyVehicleScreenPosition
+    ? Math.hypot(screenPosition.x - state.journeyVehicleScreenPosition.x, screenPosition.y - state.journeyVehicleScreenPosition.y)
+    : 0;
+  state.journeyVehicleScreenPosition = screenPosition;
+  // Keep the centre of the model on the head of the orange line. The earlier
+  // rear-axle visual offset is what made the car appear detached and ahead.
+  state.journeyVehicle.style.setProperty("--vehicle-x", `${screenPosition.x}px`);
+  state.journeyVehicle.style.setProperty("--vehicle-y", `${screenPosition.y}px`);
+  const driving = state.journeyAnimating && progress > .0001 && progress < .9999;
+  const attachment = state.journeyVehicle3d?.update(
+    state.journeyVehicleHeading,
+    frameTime,
+    driving,
+    travelPixels,
+    speedKph,
+    steeringTarget
+  );
+  if (attachment) {
+    state.journeyVehicle.style.setProperty("--vehicle-anchor-x", `${attachment.x}px`);
+    state.journeyVehicle.style.setProperty("--vehicle-anchor-y", `${attachment.y}px`);
+  }
 }
 
 function setJourneyLanding() {
@@ -802,16 +1399,65 @@ function moveMapToDay(day, instant = false) {
   });
 }
 
+function transitionJourneyTo3d(app, instant = false) {
+  const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (instant || reducedMotion) {
+    app.classList.add("journey-tilted");
+    return Promise.resolve();
+  }
+
+  return new Promise(resolve => {
+    let finished = false;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      perspectiveScene.removeEventListener("transitionend", onTransitionEnd);
+      resolve();
+    };
+    const onTransitionEnd = event => {
+      if (event.target === perspectiveScene && event.propertyName === "transform") finish();
+    };
+    perspectiveScene.addEventListener("transitionend", onTransitionEnd);
+    requestAnimationFrame(() => requestAnimationFrame(() => app.classList.add("journey-tilted")));
+    window.setTimeout(finish, 1_850);
+  });
+}
+
 function animateRoutePath(item, duration, onProgress) {
   return new Promise(resolve => {
     const startedAt = performance.now();
+    let previousFrameTime = startedAt;
+    let displayedProgress = 0;
+    let progressVelocity = 0;
     const drawFrame = now => {
       const elapsed = Math.min(1, (now - startedAt) / duration);
-      const progress = -(Math.cos(Math.PI * elapsed) - 1) / 2;
-      item.path.style.strokeDashoffset = `${item.length * (1 - progress)}`;
-      onProgress(progress);
-      if (elapsed < 1) requestAnimationFrame(drawFrame);
-      else resolve();
+      const recordedMotion = routePlaybackAt(item.playback, elapsed);
+      const targetProgress = recordedMotion?.progress ?? elapsed * elapsed * elapsed * (elapsed * (elapsed * 6 - 15) + 10);
+      const deltaTime = THREE.MathUtils.clamp((now - previousFrameTime) / 1000, .001, .05);
+      const damped = criticallyDampedProgress(displayedProgress, targetProgress, progressVelocity, .48, deltaTime);
+      displayedProgress = damped.value;
+      progressVelocity = damped.velocity;
+
+      // Derive the displayed speed from the damped distance rather than the
+      // noisy instantaneous GPX speed so wheel and body dynamics share one
+      // acceleration/deceleration profile.
+      let displayedSpeedKph = recordedMotion?.speedKph || 0;
+      if (item.playback) {
+        const recordedHours = item.playback.durationMs / 3_600_000;
+        displayedSpeedKph = progressVelocity * item.playback.totalDistanceKm * (duration / 1000) / recordedHours;
+      }
+      displayedSpeedKph = THREE.MathUtils.clamp(displayedSpeedKph, 0, 140);
+      item.path.style.strokeDashoffset = `${item.length * (1 - displayedProgress)}`;
+      onProgress(displayedProgress, { ...recordedMotion, speedKph: displayedSpeedKph }, now);
+      previousFrameTime = now;
+
+      const settling = elapsed >= 1 && displayedProgress < .9995 && now - startedAt < duration + 2_000;
+      if (elapsed < 1 || settling) requestAnimationFrame(drawFrame);
+      else {
+        item.path.style.strokeDashoffset = "0";
+        onProgress(1, { ...(recordedMotion || {}), speedKph: 0 }, now);
+        resolve();
+      }
     };
     requestAnimationFrame(drawFrame);
   });
@@ -822,11 +1468,16 @@ async function startJourney({ instant = false } = {}) {
   state.journeyStarted = true;
   state.journeyAnimating = true;
   const app = document.getElementById("app");
-  app.classList.add("journey-started", "journey-tilted");
+  app.classList.add("journey-started");
+  app.classList.remove("journey-tilted");
+  app.dataset.journeyAnimation = "tilting";
   const firstDay = state.days[0];
 
   try {
-    await moveMapToDay(firstDay, instant);
+    await Promise.all([
+      moveMapToDay(firstDay, instant),
+      transitionJourneyTo3d(app, instant)
+    ]);
     map.invalidateSize(false);
 
     const paths = firstDay.layer.getLayers().map(layer => {
@@ -835,21 +1486,28 @@ async function startJourney({ instant = false } = {}) {
       const length = Math.max(1, path.getTotalLength());
       path.style.strokeDasharray = `${length} ${length}`;
       path.style.strokeDashoffset = `${length}`;
-      return { layer, path, length };
+      return { layer, path, length, playback: createRoutePlayback(layer.options.playbackPoints) };
     }).filter(Boolean);
 
     styleDayRoute(firstDay, { opacity: 1, weight: 5 });
     createJourneyVehicle();
+    await state.journeyVehicle3d?.ready;
+    app.dataset.journeyAnimation = "driving";
     const totalLength = paths.reduce((total, item) => total + item.length, 0) || 1;
+    const totalRecordedDuration = paths.reduce((total, item) => total + (item.playback?.durationMs || 0), 0);
     for (const item of paths) {
       placeJourneyVehicle(item, 0);
-      const duration = instant ? 0 : Math.max(720, DAY_ONE_DRAW_DURATION * item.length / totalLength);
-      if (duration) await animateRoutePath(item, duration, progress => placeJourneyVehicle(item, progress));
-      else placeJourneyVehicle(item, 1);
+      const durationWeight = totalRecordedDuration && item.playback
+        ? item.playback.durationMs / totalRecordedDuration
+        : item.length / totalLength;
+      const duration = instant ? 0 : Math.max(720, DAY_ONE_DRAW_DURATION * durationWeight);
+      if (duration) await animateRoutePath(item, duration, (progress, motion, frameTime) => placeJourneyVehicle(item, progress, motion, frameTime));
+      placeJourneyVehicle(item, 1, { speedKph: 0 });
       item.path.style.strokeDasharray = "";
       item.path.style.strokeDashoffset = "";
     }
 
+    state.journeyVehicle3d?.update(state.journeyVehicleHeading ?? 0, performance.now(), false);
     firstDay.callout?.setOpacity(1);
     state.activeDay = firstDay.dayKey;
     app.dataset.journeyAnimation = "complete";

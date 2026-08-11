@@ -13,6 +13,7 @@
   "dependencies": {
     "leaflet": "^1.9.4",
     "leaflet-polylineoffset": "^1.1.1",
+    "three": "^0.185.1",
     "world-atlas": "^2.0.2"
   },
   "devDependencies": {
